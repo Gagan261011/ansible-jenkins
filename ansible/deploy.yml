@@ -1,0 +1,246 @@
+---
+# =============================================================================
+# Ansible Playbook: Deploy Java CRUD Application
+# Chain: Ansible Master -> Ansible Slave -> Application Server
+# =============================================================================
+#
+# This playbook is executed on the Ansible Slave and uses SSH from the Slave
+# to deploy the application to the App Server, proving the full chain:
+# Jenkins -> Master -> Slave -> App
+#
+# Usage:
+#   ansible-playbook deploy.yml -e artifact_path=/opt/artifacts/app.jar
+#
+# =============================================================================
+
+- name: Deploy Java CRUD Application via Slave to App Server
+  hosts: slave
+  become: no
+  gather_facts: yes
+  
+  vars:
+    artifact_path: /opt/artifacts/app.jar
+    app_dest_path: /opt/app/app.jar
+    app_service_name: crud-app
+    app_port: 8080
+    java_opts: "-Xms256m -Xmx512m"
+  
+  tasks:
+    # =========================================================================
+    # Pre-deployment Checks
+    # =========================================================================
+    
+    - name: Display deployment information
+      debug:
+        msg: |
+          ========================================
+          Deployment Chain: Master -> Slave -> App
+          Artifact: {{ artifact_path }}
+          Destination: {{ app_dest_path }}
+          Service: {{ app_service_name }}
+          ========================================
+
+    - name: Verify artifact exists on Ansible Master
+      stat:
+        path: "{{ artifact_path }}"
+      delegate_to: localhost
+      register: artifact_check
+    
+    - name: Fail if artifact not found
+      fail:
+        msg: "ERROR: Artifact not found at {{ artifact_path }} on Ansible Master"
+      when: not artifact_check.stat.exists
+
+    - name: Display artifact info
+      debug:
+        msg: "Artifact size: {{ artifact_check.stat.size }} bytes"
+      when: artifact_check.stat.exists
+
+    # =========================================================================
+    # Copy Artifact: Master -> Slave
+    # =========================================================================
+    
+    - name: Create temporary directory on Slave
+      file:
+        path: /tmp/deploy
+        state: directory
+        mode: '0755'
+    
+    - name: Copy artifact from Master to Slave
+      copy:
+        src: "{{ artifact_path }}"
+        dest: /tmp/deploy/app.jar
+        mode: '0644'
+      register: copy_to_slave
+
+    - name: Verify artifact on Slave
+      stat:
+        path: /tmp/deploy/app.jar
+      register: slave_artifact
+
+    - name: Display Slave artifact info
+      debug:
+        msg: "Artifact copied to Slave: {{ slave_artifact.stat.size }} bytes"
+
+    # =========================================================================
+    # Deploy to App Server: Slave -> App
+    # =========================================================================
+    
+    - name: Create application directory on App Server
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo mkdir -p /opt/app && sudo chown ubuntu:ubuntu /opt/app"
+      register: create_dir_result
+      changed_when: true
+
+    - name: Stop application service on App Server (if running)
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo systemctl stop {{ app_service_name }} || true"
+      register: stop_service_result
+      changed_when: true
+      ignore_errors: yes
+
+    - name: Copy artifact from Slave to App Server
+      shell: |
+        scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          /tmp/deploy/app.jar app-server:{{ app_dest_path }}
+      register: scp_to_app_result
+      changed_when: true
+
+    - name: Verify artifact on App Server
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "ls -la {{ app_dest_path }}"
+      register: app_artifact_check
+      changed_when: false
+
+    - name: Display App Server artifact info
+      debug:
+        msg: "{{ app_artifact_check.stdout }}"
+
+    # =========================================================================
+    # Configure Systemd Service
+    # =========================================================================
+
+    - name: Create/Update systemd service file on App Server
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo tee /etc/systemd/system/{{ app_service_name }}.service << 'EOSVC'
+        [Unit]
+        Description=Java CRUD Application
+        After=network.target
+        
+        [Service]
+        Type=simple
+        User=ubuntu
+        WorkingDirectory=/opt/app
+        Environment=\"JAVA_OPTS={{ java_opts }}\"
+        ExecStart=/usr/bin/java {{ java_opts }} -jar {{ app_dest_path }}
+        Restart=always
+        RestartSec=10
+        StandardOutput=journal
+        StandardError=journal
+        SuccessExitStatus=143
+        
+        [Install]
+        WantedBy=multi-user.target
+        EOSVC"
+      register: systemd_result
+      changed_when: true
+
+    - name: Reload systemd daemon on App Server
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo systemctl daemon-reload"
+      register: daemon_reload_result
+      changed_when: true
+
+    - name: Enable and start application service on App Server
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo systemctl enable {{ app_service_name }} && sudo systemctl restart {{ app_service_name }}"
+      register: start_service_result
+      changed_when: true
+
+    # =========================================================================
+    # Post-deployment Verification
+    # =========================================================================
+
+    - name: Wait for application to start
+      pause:
+        seconds: 20
+        prompt: "Waiting for application to initialize..."
+
+    - name: Check application service status on App Server
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo systemctl is-active {{ app_service_name }}"
+      register: service_status
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Display service status
+      debug:
+        msg: "Service status: {{ service_status.stdout | default('unknown') }}"
+
+    - name: Get application logs (last 20 lines)
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "sudo journalctl -u {{ app_service_name }} -n 20 --no-pager" || true
+      register: app_logs
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Display application logs
+      debug:
+        msg: "{{ app_logs.stdout_lines | default(['No logs available']) }}"
+
+    - name: Test application endpoint from Slave
+      shell: |
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+          "curl -s -o /dev/null -w '%{http_code}' http://localhost:{{ app_port }}/items" || echo "000"
+      register: health_check
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Display health check result
+      debug:
+        msg: "Health check HTTP code: {{ health_check.stdout }}"
+
+    # =========================================================================
+    # Cleanup
+    # =========================================================================
+
+    - name: Clean up temporary files on Slave
+      file:
+        path: /tmp/deploy
+        state: absent
+
+    # =========================================================================
+    # Summary
+    # =========================================================================
+
+    - name: Deployment Summary
+      debug:
+        msg: |
+          ========================================
+          DEPLOYMENT COMPLETE
+          ========================================
+          Chain: Master -> Slave -> App Server
+          Service: {{ app_service_name }}
+          Status: {{ service_status.stdout | default('unknown') }}
+          Health: HTTP {{ health_check.stdout | default('unknown') }}
+          ========================================
+      when: service_status.stdout is defined and service_status.stdout == "active"
+
+    - name: Deployment Warning
+      debug:
+        msg: |
+          ========================================
+          WARNING: Service may not be fully ready
+          ========================================
+          Service Status: {{ service_status.stdout | default('unknown') }}
+          Check logs: journalctl -u {{ app_service_name }} -f
+          ========================================
+      when: service_status.stdout is not defined or service_status.stdout != "active"

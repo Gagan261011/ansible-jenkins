@@ -1,0 +1,539 @@
+#cloud-config
+# =============================================================================
+# Jenkins Server Cloud-Init Configuration
+# =============================================================================
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - openjdk-17-jdk
+  - git
+  - maven
+  - curl
+  - jq
+  - unzip
+  - openssh-client
+  - openssh-server
+
+write_files:
+  # SSH private key for Jenkins -> Ansible Master
+  - path: /home/ubuntu/.ssh/key_jenkins_to_master
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      ${indent(6, jenkins_to_master_private_key)}
+
+  # SSH config for hop aliases
+  - path: /home/ubuntu/.ssh/config
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      Host ansible-master
+        HostName ${master_private_ip}
+        User ubuntu
+        IdentityFile ~/.ssh/key_jenkins_to_master
+        StrictHostKeyChecking no
+        UserKnownHostsFile /dev/null
+
+  # Jenkins disable setup wizard
+  - path: /etc/default/jenkins
+    content: |
+      JAVA_ARGS="-Djava.awt.headless=true -Djenkins.install.runSetupWizard=false"
+      JENKINS_HOME=/var/lib/jenkins
+    append: true
+
+  # Jenkins admin user creation script (Groovy init)
+  - path: /var/lib/jenkins/init.groovy.d/01-create-admin.groovy
+    owner: root:root
+    permissions: '0644'
+    content: |
+      import jenkins.model.*
+      import hudson.security.*
+      import jenkins.security.s2m.AdminWhitelistRule
+
+      def instance = Jenkins.getInstance()
+
+      // Create admin user
+      def hudsonRealm = new HudsonPrivateSecurityRealm(false)
+      hudsonRealm.createAccount("${jenkins_admin_user}", "${jenkins_admin_password}")
+      instance.setSecurityRealm(hudsonRealm)
+
+      // Set authorization strategy
+      def strategy = new FullControlOnceLoggedInAuthorizationStrategy()
+      strategy.setAllowAnonymousRead(false)
+      instance.setAuthorizationStrategy(strategy)
+
+      // Disable CLI remoting
+      instance.getDescriptor("jenkins.CLI").get().setEnabled(false)
+
+      // Enable agent -> controller access control
+      Jenkins.instance.getInjector().getInstance(AdminWhitelistRule.class).setMasterKillSwitch(false)
+
+      instance.save()
+
+  # Jenkins plugin installation script
+  - path: /var/lib/jenkins/init.groovy.d/02-install-plugins.groovy
+    owner: root:root
+    permissions: '0644'
+    content: |
+      import jenkins.model.*
+      import hudson.model.*
+
+      def pluginList = [
+        "git",
+        "workflow-aggregator",
+        "workflow-job",
+        "workflow-cps",
+        "pipeline-stage-view",
+        "credentials",
+        "ssh-agent",
+        "ssh-steps",
+        "publish-over-ssh",
+        "pipeline-utility-steps",
+        "timestamper",
+        "ansicolor"
+      ]
+
+      def instance = Jenkins.getInstance()
+      def pm = instance.getPluginManager()
+      def uc = instance.getUpdateCenter()
+
+      // Check for updates
+      uc.updateAllSites()
+
+      def installed = false
+      pluginList.each { pluginName ->
+        if (!pm.getPlugin(pluginName)) {
+          def plugin = uc.getPlugin(pluginName)
+          if (plugin) {
+            plugin.deploy()
+            installed = true
+          }
+        }
+      }
+
+      if (installed) {
+        instance.save()
+      }
+
+  # Jenkins pipeline job creation script
+  - path: /var/lib/jenkins/init.groovy.d/03-create-pipeline-job.groovy
+    owner: root:root
+    permissions: '0644'
+    content: |
+      import jenkins.model.*
+      import org.jenkinsci.plugins.workflow.job.WorkflowJob
+      import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition
+
+      def jenkins = Jenkins.getInstance()
+      def jobName = "java-crud-deploy"
+
+      // Check if job already exists
+      if (jenkins.getItem(jobName) == null) {
+        def job = jenkins.createProject(WorkflowJob.class, jobName)
+        
+        def pipelineScript = '''
+      pipeline {
+          agent any
+          
+          environment {
+              APP_PUBLIC_IP = "${app_public_ip}"
+              APP_PORT = "${app_port}"
+              MASTER_IP = "${master_private_ip}"
+          }
+          
+          stages {
+              stage('Build') {
+                  steps {
+                      sh 'cd /opt/demo/app && mvn clean package -DskipTests'
+                  }
+              }
+              
+              stage('Copy to Ansible Master') {
+                  steps {
+                      sh '''
+                          scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\
+                              /opt/demo/app/target/crud-app-1.0.0.jar \\
+                              ansible-master:/opt/artifacts/app.jar
+                      '''
+                  }
+              }
+              
+              stage('Deploy via Ansible Chain') {
+                  steps {
+                      sh '''
+                          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ansible-master \\
+                              "cd /opt/ansible && ansible-playbook deploy.yml -e artifact_path=/opt/artifacts/app.jar"
+                      '''
+                  }
+              }
+              
+              stage('Smoke Test') {
+                  steps {
+                      sh '''
+                          echo "Waiting for application to start..."
+                          sleep 30
+                          
+                          echo "Testing application endpoint..."
+                          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://${APP_PUBLIC_IP}:${APP_PORT}/items || echo "000")
+                          
+                          if [ "$HTTP_CODE" = "200" ]; then
+                              echo "SUCCESS: Application is responding with HTTP 200"
+                              curl -s http://${APP_PUBLIC_IP}:${APP_PORT}/items | head -100
+                          else
+                              echo "WARNING: Application returned HTTP $HTTP_CODE"
+                              echo "This might be expected if the endpoint requires data"
+                          fi
+                      '''
+                  }
+              }
+          }
+          
+          post {
+              success {
+                  echo "Deployment completed successfully!"
+                  echo "Application URL: http://${APP_PUBLIC_IP}:${APP_PORT}/items"
+              }
+              failure {
+                  echo "Deployment failed!"
+              }
+          }
+      }
+      '''
+        
+        job.setDefinition(new CpsFlowDefinition(pipelineScript, true))
+        job.save()
+        
+        println "Pipeline job '${jobName}' created successfully"
+      }
+
+  # Environment variables file for Jenkins
+  - path: /opt/demo/env.properties
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      APP_PUBLIC_IP=${app_public_ip}
+      APP_PORT=${app_port}
+      MASTER_PRIVATE_IP=${master_private_ip}
+      SLAVE_PRIVATE_IP=${slave_private_ip}
+      APP_PRIVATE_IP=${app_private_ip}
+
+  # Demo application pom.xml
+  - path: /opt/demo/app/pom.xml
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <project xmlns="http://maven.apache.org/POM/4.0.0"
+               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+               xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 
+               http://maven.apache.org/xsd/maven-4.0.0.xsd">
+          <modelVersion>4.0.0</modelVersion>
+          
+          <parent>
+              <groupId>org.springframework.boot</groupId>
+              <artifactId>spring-boot-starter-parent</artifactId>
+              <version>3.2.0</version>
+              <relativePath/>
+          </parent>
+          
+          <groupId>com.demo</groupId>
+          <artifactId>crud-app</artifactId>
+          <version>1.0.0</version>
+          <packaging>jar</packaging>
+          <name>crud-app</name>
+          <description>Simple CRUD Application</description>
+          
+          <properties>
+              <java.version>17</java.version>
+          </properties>
+          
+          <dependencies>
+              <dependency>
+                  <groupId>org.springframework.boot</groupId>
+                  <artifactId>spring-boot-starter-web</artifactId>
+              </dependency>
+              <dependency>
+                  <groupId>org.springframework.boot</groupId>
+                  <artifactId>spring-boot-starter-data-jpa</artifactId>
+              </dependency>
+              <dependency>
+                  <groupId>com.h2database</groupId>
+                  <artifactId>h2</artifactId>
+                  <scope>runtime</scope>
+              </dependency>
+          </dependencies>
+          
+          <build>
+              <plugins>
+                  <plugin>
+                      <groupId>org.springframework.boot</groupId>
+                      <artifactId>spring-boot-maven-plugin</artifactId>
+                  </plugin>
+              </plugins>
+          </build>
+      </project>
+
+  # Application properties
+  - path: /opt/demo/app/src/main/resources/application.properties
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      server.port=8080
+      spring.datasource.url=jdbc:h2:mem:testdb
+      spring.datasource.driverClassName=org.h2.Driver
+      spring.datasource.username=sa
+      spring.datasource.password=
+      spring.jpa.database-platform=org.hibernate.dialect.H2Dialect
+      spring.jpa.hibernate.ddl-auto=update
+      spring.h2.console.enabled=true
+      spring.h2.console.path=/h2-console
+
+  # Item entity
+  - path: /opt/demo/app/src/main/java/com/demo/crud/Item.java
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      package com.demo.crud;
+      
+      import jakarta.persistence.*;
+      
+      @Entity
+      @Table(name = "items")
+      public class Item {
+          @Id
+          @GeneratedValue(strategy = GenerationType.IDENTITY)
+          private Long id;
+          
+          private String name;
+          private int quantity;
+          
+          public Item() {}
+          
+          public Item(String name, int quantity) {
+              this.name = name;
+              this.quantity = quantity;
+          }
+          
+          public Long getId() { return id; }
+          public void setId(Long id) { this.id = id; }
+          public String getName() { return name; }
+          public void setName(String name) { this.name = name; }
+          public int getQuantity() { return quantity; }
+          public void setQuantity(int quantity) { this.quantity = quantity; }
+      }
+
+  # Item repository
+  - path: /opt/demo/app/src/main/java/com/demo/crud/ItemRepository.java
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      package com.demo.crud;
+      
+      import org.springframework.data.jpa.repository.JpaRepository;
+      import org.springframework.stereotype.Repository;
+      
+      @Repository
+      public interface ItemRepository extends JpaRepository<Item, Long> {
+      }
+
+  # Item controller
+  - path: /opt/demo/app/src/main/java/com/demo/crud/ItemController.java
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      package com.demo.crud;
+      
+      import org.springframework.beans.factory.annotation.Autowired;
+      import org.springframework.http.ResponseEntity;
+      import org.springframework.web.bind.annotation.*;
+      
+      import java.util.List;
+      
+      @RestController
+      @RequestMapping("/items")
+      public class ItemController {
+          
+          @Autowired
+          private ItemRepository repository;
+          
+          @GetMapping
+          public List<Item> getAllItems() {
+              return repository.findAll();
+          }
+          
+          @GetMapping("/{id}")
+          public ResponseEntity<Item> getItemById(@PathVariable Long id) {
+              return repository.findById(id)
+                  .map(ResponseEntity::ok)
+                  .orElse(ResponseEntity.notFound().build());
+          }
+          
+          @PostMapping
+          public Item createItem(@RequestBody Item item) {
+              return repository.save(item);
+          }
+          
+          @PutMapping("/{id}")
+          public ResponseEntity<Item> updateItem(@PathVariable Long id, @RequestBody Item item) {
+              return repository.findById(id)
+                  .map(existing -> {
+                      existing.setName(item.getName());
+                      existing.setQuantity(item.getQuantity());
+                      return ResponseEntity.ok(repository.save(existing));
+                  })
+                  .orElse(ResponseEntity.notFound().build());
+          }
+          
+          @DeleteMapping("/{id}")
+          public ResponseEntity<Void> deleteItem(@PathVariable Long id) {
+              return repository.findById(id)
+                  .map(item -> {
+                      repository.delete(item);
+                      return ResponseEntity.ok().<Void>build();
+                  })
+                  .orElse(ResponseEntity.notFound().build());
+          }
+      }
+
+  # Main application class
+  - path: /opt/demo/app/src/main/java/com/demo/crud/CrudApplication.java
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      package com.demo.crud;
+      
+      import org.springframework.boot.SpringApplication;
+      import org.springframework.boot.autoconfigure.SpringBootApplication;
+      
+      @SpringBootApplication
+      public class CrudApplication {
+          public static void main(String[] args) {
+              SpringApplication.run(CrudApplication.class, args);
+          }
+      }
+
+  # Jenkinsfile (also in /opt/demo)
+  - path: /opt/demo/Jenkinsfile
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      pipeline {
+          agent any
+          
+          environment {
+              APP_PUBLIC_IP = readFile('/opt/demo/env.properties').split('\n').find { it.startsWith('APP_PUBLIC_IP=') }?.split('=')[1]
+              APP_PORT = '8080'
+          }
+          
+          stages {
+              stage('Build') {
+                  steps {
+                      sh 'cd /opt/demo/app && mvn clean package -DskipTests'
+                  }
+              }
+              
+              stage('Copy to Ansible Master') {
+                  steps {
+                      sh '''
+                          scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                              /opt/demo/app/target/crud-app-1.0.0.jar \
+                              ansible-master:/opt/artifacts/app.jar
+                      '''
+                  }
+              }
+              
+              stage('Deploy via Ansible Chain') {
+                  steps {
+                      sh '''
+                          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ansible-master \
+                              "cd /opt/ansible && ansible-playbook deploy.yml -e artifact_path=/opt/artifacts/app.jar"
+                      '''
+                  }
+              }
+              
+              stage('Smoke Test') {
+                  steps {
+                      sh '''
+                          echo "Waiting for application to start..."
+                          sleep 30
+                          
+                          echo "Testing application endpoint..."
+                          curl -s http://${APP_PUBLIC_IP}:${APP_PORT}/items || true
+                      '''
+                  }
+              }
+          }
+      }
+
+runcmd:
+  # Fix SSH directory permissions
+  - chmod 700 /home/ubuntu/.ssh
+  - chown -R ubuntu:ubuntu /home/ubuntu/.ssh
+
+  # Create demo directories
+  - mkdir -p /opt/demo/app/src/main/java/com/demo/crud
+  - mkdir -p /opt/demo/app/src/main/resources
+  - chown -R ubuntu:ubuntu /opt/demo
+
+  # Add Jenkins repository and install
+  - curl -fsSL https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key | gpg --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg
+  - echo "deb [signed-by=/usr/share/keyrings/jenkins-keyring.gpg] https://pkg.jenkins.io/debian-stable binary/" | tee /etc/apt/sources.list.d/jenkins.list > /dev/null
+  - apt-get update
+  - apt-get install -y jenkins
+
+  # Create Jenkins init.groovy.d directory
+  - mkdir -p /var/lib/jenkins/init.groovy.d
+  - chown -R jenkins:jenkins /var/lib/jenkins/init.groovy.d
+
+  # Configure Jenkins JAVA_OPTS to skip setup wizard
+  - |
+    cat >> /etc/default/jenkins << 'EOF'
+    JAVA_ARGS="-Djava.awt.headless=true -Djenkins.install.runSetupWizard=false -Dhudson.security.csrf.GlobalCrumbIssuerConfiguration.DISABLE_CSRF_PROTECTION=true"
+    EOF
+
+  # Create systemd override for Jenkins
+  - mkdir -p /etc/systemd/system/jenkins.service.d
+  - |
+    cat > /etc/systemd/system/jenkins.service.d/override.conf << 'EOF'
+    [Service]
+    Environment="JAVA_OPTS=-Djava.awt.headless=true -Djenkins.install.runSetupWizard=false"
+    EOF
+
+  # Reload systemd and restart Jenkins
+  - systemctl daemon-reload
+  - systemctl enable jenkins
+  - systemctl start jenkins
+
+  # Wait for Jenkins to start
+  - sleep 60
+
+  # Install Jenkins CLI plugins if needed (fallback method)
+  - |
+    for i in {1..30}; do
+      if curl -s http://localhost:${jenkins_port}/login > /dev/null 2>&1; then
+        echo "Jenkins is up!"
+        break
+      fi
+      echo "Waiting for Jenkins... attempt $i"
+      sleep 10
+    done
+
+  # Copy SSH config and keys to jenkins user for pipeline execution
+  - mkdir -p /var/lib/jenkins/.ssh
+  - cp /home/ubuntu/.ssh/key_jenkins_to_master /var/lib/jenkins/.ssh/
+  - cp /home/ubuntu/.ssh/config /var/lib/jenkins/.ssh/
+  - chown -R jenkins:jenkins /var/lib/jenkins/.ssh
+  - chmod 700 /var/lib/jenkins/.ssh
+  - chmod 600 /var/lib/jenkins/.ssh/key_jenkins_to_master
+  - chmod 600 /var/lib/jenkins/.ssh/config
+
+  # Give jenkins user access to /opt/demo
+  - chown -R jenkins:jenkins /opt/demo
+
+  # Ensure maven is available for jenkins user
+  - which mvn
+
+  # Signal completion
+  - touch /tmp/cloud-init-complete

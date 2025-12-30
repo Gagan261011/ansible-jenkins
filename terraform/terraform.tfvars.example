@@ -1,0 +1,43 @@
+# =============================================================================
+# Terraform Variables Example
+# =============================================================================
+# Copy this file to terraform.tfvars and customize values
+# =============================================================================
+
+# AWS Region
+aws_region = "us-east-1"
+
+# EC2 Instance Type (t3.medium recommended for Jenkins)
+instance_type = "t3.medium"
+
+# Your public IP CIDR for SSH access to Jenkins
+# Find your IP: curl ifconfig.me
+# Use "0.0.0.0/0" for demo (not recommended for production)
+my_cidr = "YOUR_IP_HERE/32"
+
+# VPC CIDR block
+vpc_cidr = "10.0.0.0/16"
+
+# Public subnet CIDR
+public_subnet_cidr = "10.0.1.0/24"
+
+# Project name (used for resource naming)
+project_name = "jenkins-ansible-demo"
+
+# Application port
+app_port = 8080
+
+# Jenkins port
+jenkins_port = 8080
+
+# Jenkins admin username
+jenkins_admin_user = "admin"
+
+# CIDR allowed to access the application (0.0.0.0/0 for public)
+app_allowed_cidr = "0.0.0.0/0"
+
+# Enable automatic sanity check at end of terraform apply
+enable_sanity_check = true
+
+# Timeout for sanity checks in minutes
+sanity_timeout_minutes = 20

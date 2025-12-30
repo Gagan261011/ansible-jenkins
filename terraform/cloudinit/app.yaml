@@ -1,0 +1,68 @@
+#cloud-config
+# =============================================================================
+# Application Server Cloud-Init Configuration
+# =============================================================================
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - openjdk-17-jre
+  - openssh-client
+  - openssh-server
+  - curl
+
+write_files:
+  # SSH public key from Ansible Slave (authorized_keys)
+  - path: /home/ubuntu/.ssh/authorized_keys
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      ${slave_to_app_public_key}
+    append: true
+
+  # Placeholder systemd service for the Java application
+  - path: /etc/systemd/system/crud-app.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Java CRUD Application
+      After=network.target
+      
+      [Service]
+      Type=simple
+      User=ubuntu
+      WorkingDirectory=/opt/app
+      ExecStart=/usr/bin/java -jar /opt/app/app.jar
+      Restart=always
+      RestartSec=10
+      StandardOutput=journal
+      StandardError=journal
+      
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  # Fix SSH directory permissions
+  - chmod 700 /home/ubuntu/.ssh
+  - chown -R ubuntu:ubuntu /home/ubuntu/.ssh
+  - chmod 600 /home/ubuntu/.ssh/authorized_keys
+
+  # Create application directory
+  - mkdir -p /opt/app
+  - chown -R ubuntu:ubuntu /opt/app
+
+  # Enable the service but don't start it (no jar yet)
+  - systemctl daemon-reload
+  - systemctl enable crud-app
+
+  # Ensure SSH service is running
+  - systemctl enable ssh
+  - systemctl start ssh
+
+  # Verify Java installation
+  - java -version
+
+  # Signal completion
+  - touch /tmp/cloud-init-complete

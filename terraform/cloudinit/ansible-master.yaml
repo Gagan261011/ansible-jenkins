@@ -1,0 +1,191 @@
+#cloud-config
+# =============================================================================
+# Ansible Master Cloud-Init Configuration
+# =============================================================================
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - ansible
+  - python3
+  - python3-pip
+  - git
+  - rsync
+  - openssh-client
+  - openssh-server
+  - sshpass
+
+write_files:
+  # SSH public key from Jenkins (authorized_keys)
+  - path: /home/ubuntu/.ssh/authorized_keys
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      ${jenkins_to_master_public_key}
+    append: true
+
+  # SSH private key for Ansible Master -> Ansible Slave
+  - path: /home/ubuntu/.ssh/key_master_to_slave
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      ${indent(6, master_to_slave_private_key)}
+
+  # SSH config for hop aliases
+  - path: /home/ubuntu/.ssh/config
+    owner: ubuntu:ubuntu
+    permissions: '0600'
+    content: |
+      Host ansible-slave
+        HostName ${slave_private_ip}
+        User ubuntu
+        IdentityFile ~/.ssh/key_master_to_slave
+        StrictHostKeyChecking no
+        UserKnownHostsFile /dev/null
+
+  # Ansible inventory
+  - path: /opt/ansible/inventory/hosts
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      [slave]
+      ansible-slave ansible_host=${slave_private_ip} ansible_user=ubuntu ansible_ssh_private_key_file=/home/ubuntu/.ssh/key_master_to_slave ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+      
+      [all:vars]
+      ansible_python_interpreter=/usr/bin/python3
+      app_private_ip=${app_private_ip}
+
+  # Ansible configuration
+  - path: /opt/ansible/ansible.cfg
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      [defaults]
+      inventory = /opt/ansible/inventory/hosts
+      host_key_checking = False
+      remote_user = ubuntu
+      timeout = 30
+      
+      [ssh_connection]
+      ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+
+  # Ansible playbook for deployment (Master -> Slave -> App chain)
+  - path: /opt/ansible/deploy.yml
+    owner: ubuntu:ubuntu
+    permissions: '0644'
+    content: |
+      ---
+      # =============================================================================
+      # Deployment Playbook: Master -> Slave -> App Server Chain
+      # =============================================================================
+      
+      - name: Deploy Java CRUD Application via Slave
+        hosts: slave
+        become: no
+        vars:
+          artifact_path: /opt/artifacts/app.jar
+          app_dest_path: /opt/app/app.jar
+          app_service_name: crud-app
+        
+        tasks:
+          - name: Ensure artifact exists on master
+            stat:
+              path: "{{ artifact_path }}"
+            delegate_to: localhost
+            register: artifact_stat
+          
+          - name: Fail if artifact doesn't exist
+            fail:
+              msg: "Artifact not found at {{ artifact_path }}"
+            when: not artifact_stat.stat.exists
+          
+          - name: Copy artifact from Master to Slave
+            copy:
+              src: "{{ artifact_path }}"
+              dest: /tmp/app.jar
+              mode: '0644'
+          
+          - name: Create app directory on App Server via SSH from Slave
+            shell: |
+              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+                "sudo mkdir -p /opt/app && sudo chown ubuntu:ubuntu /opt/app"
+            register: mkdir_result
+            changed_when: true
+          
+          - name: Copy artifact from Slave to App Server
+            shell: |
+              scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                /tmp/app.jar app-server:/opt/app/app.jar
+            register: scp_result
+            changed_when: true
+          
+          - name: Create systemd service file on App Server
+            shell: |
+              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+                "sudo tee /etc/systemd/system/crud-app.service << 'EOF'
+              [Unit]
+              Description=Java CRUD Application
+              After=network.target
+              
+              [Service]
+              Type=simple
+              User=ubuntu
+              WorkingDirectory=/opt/app
+              ExecStart=/usr/bin/java -jar /opt/app/app.jar
+              Restart=always
+              RestartSec=10
+              
+              [Install]
+              WantedBy=multi-user.target
+              EOF"
+            register: systemd_result
+            changed_when: true
+          
+          - name: Reload systemd and restart application on App Server
+            shell: |
+              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+                "sudo systemctl daemon-reload && sudo systemctl enable crud-app && sudo systemctl restart crud-app"
+            register: restart_result
+            changed_when: true
+          
+          - name: Wait for application to start
+            pause:
+              seconds: 15
+          
+          - name: Verify application is running on App Server
+            shell: |
+              ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null app-server \
+                "sudo systemctl is-active crud-app"
+            register: app_status
+            changed_when: false
+            ignore_errors: yes
+          
+          - name: Show application status
+            debug:
+              msg: "Application status: {{ app_status.stdout }}"
+          
+          - name: Clean up temporary artifact on Slave
+            file:
+              path: /tmp/app.jar
+              state: absent
+
+runcmd:
+  # Fix SSH directory permissions
+  - chmod 700 /home/ubuntu/.ssh
+  - chown -R ubuntu:ubuntu /home/ubuntu/.ssh
+  - chmod 600 /home/ubuntu/.ssh/authorized_keys
+  - chmod 600 /home/ubuntu/.ssh/key_master_to_slave
+  - chmod 600 /home/ubuntu/.ssh/config
+
+  # Create directories
+  - mkdir -p /opt/ansible/inventory
+  - mkdir -p /opt/artifacts
+  - chown -R ubuntu:ubuntu /opt/ansible
+  - chown -R ubuntu:ubuntu /opt/artifacts
+
+  # Test Ansible installation
+  - ansible --version
+
+  # Signal completion
+  - touch /tmp/cloud-init-complete
